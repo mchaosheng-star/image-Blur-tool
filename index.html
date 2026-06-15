@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#16213e">
+<title>Blur Tool</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;touch-action:manipulation}
+body{font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#1a1a2e;color:#eee;display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+main{flex:1;display:flex;justify-content:center;align-items:center;overflow:hidden;min-height:0}
+#canvas-wrap{position:relative;line-height:0;max-width:100%;max-height:100%}
+canvas{display:block;max-width:100%;max-height:100%;touch-action:none}
+#placeholder{color:#666;text-align:center;padding:40px 24px;border:2px dashed #333;border-radius:12px;font-size:.9rem}
+.panel{background:#16213e;border-top:1px solid #0f3460;padding:10px 12px;flex-shrink:0}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.row:last-child{margin-bottom:0}
+.row label,.row button,.row select{padding:10px 14px;border-radius:8px;border:1px solid #0f3460;background:#1a1a2e;color:#eee;font-size:.85rem;min-height:44px;display:inline-flex;align-items:center;gap:6px}
+.row button.active{background:#e94560;border-color:#e94560}
+.row input[type=range]{flex:1;min-width:80px;accent-color:#e94560;height:44px}
+.row select{flex:1;min-width:0}
+input[type=file]{display:none}
+#saveModal{position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:99;display:none;flex-direction:column;align-items:center;justify-content:center;padding:20px}
+#saveModal.show{display:flex}
+#saveModal img{max-width:100%;max-height:70vh;border-radius:8px}
+#saveModal p{margin-top:16px;color:#aaa;font-size:.9rem;text-align:center}
+#saveModal button{margin-top:16px;padding:12px 24px;border-radius:8px;border:none;background:#e94560;color:#fff;font-size:1rem;min-height:44px}
+</style>
+</head>
+<body>
+<main>
+<div id="canvas-wrap"><div id="placeholder">Tap Upload to select a photo</div></div>
+</main>
+<div class="panel">
+<div class="row">
+<label style="flex:1;justify-content:center">Upload<input type="file" id="fileInput" accept="image/*"></label>
+<button id="downloadBtn" style="flex:1;justify-content:center">Save</button>
+</div>
+<div class="row">
+<select id="preset"></select>
+</div>
+<div class="row">
+<button id="toolRect" class="active">Rectangle</button>
+<button id="toolBrush">Brush</button>
+<button id="undoBtn">Undo</button>
+<button id="resetBtn">Reset</button>
+</div>
+<div class="row">
+<label style="flex:1">Blur <input type="range" id="blurAmount" min="2" max="40" value="15"></label>
+</div>
+<div class="row">
+<label style="flex:1">Brush <input type="range" id="brushSize" min="10" max="120" value="50"></label>
+</div>
+</div>
+<div id="saveModal">
+<img id="savePreview" alt="">
+<p>Long-press the image → Save to Photos</p>
+<button id="closeModal">Close</button>
+</div>
+<script>
+const PRESETS=[
+  {id:'auto',label:'My iPhone (auto)'},
+  {id:'1179x2556',label:'iPhone 15 Pro'},
+  {id:'1284x2778',label:'iPhone 14 Plus'},
+  {id:'1290x2796',label:'iPhone 15 Pro Max'},
+  {id:'1170x2532',label:'iPhone 14 Pro'},
+  {id:'1080x1920',label:'1080×1920'},
+  {id:'custom',label:'Original size'}
+];
+const fileInput=document.getElementById('fileInput');
+const preset=document.getElementById('preset');
+const toolRect=document.getElementById('toolRect');
+const toolBrush=document.getElementById('toolBrush');
+const blurAmount=document.getElementById('blurAmount');
+const brushSize=document.getElementById('brushSize');
+const undoBtn=document.getElementById('undoBtn');
+const resetBtn=document.getElementById('resetBtn');
+const downloadBtn=document.getElementById('downloadBtn');
+const wrap=document.getElementById('canvas-wrap');
+const placeholder=document.getElementById('placeholder');
+const saveModal=document.getElementById('saveModal');
+const savePreview=document.getElementById('savePreview');
+const closeModal=document.getElementById('closeModal');
+
+PRESETS.forEach(p=>{const o=document.createElement('option');o.value=p.id;o.textContent=p.label;preset.appendChild(o)});
+preset.value='auto';
+
+let canvas,ctx,sourceImg,originalData;
+let tool='rect',drawing=false,startX,startY,rect=null;
+let history=[];
+
+function getAutoSize(){
+  const dpr=window.devicePixelRatio||1;
+  const w=Math.round(Math.min(screen.width,screen.height)*dpr);
+  const h=Math.round(Math.max(screen.width,screen.height)*dpr);
+  return[w,h];
+}
+
+function getPresetSize(){
+  if(preset.value==='auto')return getAutoSize();
+  if(preset.value==='custom')return sourceImg?[sourceImg.width,sourceImg.height]:getAutoSize();
+  return preset.value.split('x').map(Number);
+}
+
+function initCanvas(w,h){
+  if(canvas)canvas.remove();
+  canvas=document.createElement('canvas');
+  canvas.width=w;canvas.height=h;
+  ctx=canvas.getContext('2d');
+  wrap.appendChild(canvas);
+  placeholder.style.display='none';
+  bindEvents();
+  fitCanvas();
+}
+
+function fitCanvas(){
+  if(!canvas)return;
+  const main=document.querySelector('main');
+  const panel=document.querySelector('.panel');
+  const maxW=main.clientWidth-8;
+  const maxH=main.clientHeight-8;
+  const scale=Math.min(maxW/canvas.width,maxH/canvas.height,1);
+  canvas.style.width=Math.round(canvas.width*scale)+'px';
+  canvas.style.height=Math.round(canvas.height*scale)+'px';
+}
+
+function loadImage(file){
+  const reader=new FileReader();
+  reader.onload=e=>{
+    const img=new Image();
+    img.onload=()=>{
+      sourceImg=img;
+      const[w,h]=getPresetSize();
+      initCanvas(w,h);
+      drawCover(img,w,h);
+      history=[];
+      saveState();
+    };
+    img.src=e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function drawCover(img,cw,ch){
+  const ir=img.width/img.height,cr=cw/ch;
+  let sw,sh,sx,sy;
+  if(ir>cr){sh=img.height;sw=sh*cr;sx=(img.width-sw)/2;sy=0}
+  else{sw=img.width;sh=sw/cr;sx=0;sy=(img.height-sh)/2}
+  ctx.drawImage(img,sx,sy,sw,sh,0,0,cw,ch);
+  originalData=ctx.getImageData(0,0,cw,ch);
+}
+
+function saveState(){
+  history.push(ctx.getImageData(0,0,canvas.width,canvas.height));
+  if(history.length>20)history.shift();
+}
+
+function undo(){
+  if(history.length<=1)return;
+  history.pop();
+  ctx.putImageData(history[history.length-1],0,0);
+}
+
+function reset(){
+  if(!originalData)return;
+  ctx.putImageData(originalData,0,0);
+  history=[originalData];
+}
+
+function applyBlurRect(x,y,w,h){
+  const blur=+blurAmount.value;
+  const pad=blur*2;
+  const sx=Math.max(0,Math.floor(x)-pad);
+  const sy=Math.max(0,Math.floor(y)-pad);
+  const sw=Math.min(canvas.width-sx,Math.ceil(w)+pad*2);
+  const sh=Math.min(canvas.height-sy,Math.ceil(h)+pad*2);
+  if(sw<=0||sh<=0)return;
+  const tmp=document.createElement('canvas');
+  tmp.width=sw;tmp.height=sh;
+  const t=tmp.getContext('2d');
+  t.drawImage(canvas,sx,sy,sw,sh,0,0,sw,sh);
+  t.filter=`blur(${blur}px)`;
+  t.drawImage(tmp,0,0);
+  ctx.drawImage(tmp,0,0,sw,sh,sx,sy,sw,sh);
+}
+
+function applyBlurBrush(x,y,r){
+  const blur=+blurAmount.value;
+  const d=r*2+blur*4;
+  const tmp=document.createElement('canvas');
+  tmp.width=d;tmp.height=d;
+  const t=tmp.getContext('2d');
+  t.beginPath();t.arc(d/2,d/2,r+blur*2,0,Math.PI*2);t.clip();
+  t.drawImage(canvas,x-r-blur*2,y-r-blur*2,d,d,0,0,d,d);
+  t.filter=`blur(${blur}px)`;
+  t.drawImage(tmp,0,0);
+  ctx.save();
+  ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.clip();
+  ctx.drawImage(tmp,0,0,d,d,x-r-blur*2,y-r-blur*2,d,d);
+  ctx.restore();
+}
+
+function getPos(e){
+  const r=canvas.getBoundingClientRect();
+  const sx=canvas.width/r.width,sy=canvas.height/r.height;
+  const t=e.touches?e.touches[0]:e;
+  return{x:(t.clientX-r.left)*sx,y:(t.clientY-r.top)*sy};
+}
+
+function drawRectPreview(){
+  if(!rect)return;
+  ctx.putImageData(history[history.length-1],0,0);
+  ctx.strokeStyle='#e94560';ctx.lineWidth=2;ctx.setLineDash([6,4]);
+  ctx.strokeRect(rect.x,rect.y,rect.w,rect.h);
+  ctx.setLineDash([]);
+}
+
+function bindEvents(){
+  canvas.onmousedown=null;canvas.onmousemove=null;canvas.onmouseup=null;
+  canvas.ontouchstart=null;canvas.ontouchmove=null;canvas.ontouchend=null;
+  const start=e=>{
+    e.preventDefault();
+    drawing=true;
+    const p=getPos(e);
+    startX=p.x;startY=p.y;
+    rect=tool==='rect'?{x:p.x,y:p.y,w:0,h:0}:null;
+  };
+  const move=e=>{
+    if(!drawing)return;
+    e.preventDefault();
+    const p=getPos(e);
+    if(tool==='rect'){
+      rect.x=Math.min(startX,p.x);rect.y=Math.min(startY,p.y);
+      rect.w=Math.abs(p.x-startX);rect.h=Math.abs(p.y-startY);
+      drawRectPreview();
+    }else applyBlurBrush(p.x,p.y,+brushSize.value/2);
+  };
+  const end=e=>{
+    if(!drawing)return;
+    drawing=false;
+    if(tool==='rect'&&rect&&rect.w>2&&rect.h>2){
+      applyBlurRect(rect.x,rect.y,rect.w,rect.h);
+      saveState();rect=null;
+    }else if(tool==='brush')saveState();
+  };
+  canvas.addEventListener('mousedown',start);
+  canvas.addEventListener('mousemove',move);
+  canvas.addEventListener('mouseup',end);
+  canvas.addEventListener('mouseleave',end);
+  canvas.addEventListener('touchstart',start,{passive:false});
+  canvas.addEventListener('touchmove',move,{passive:false});
+  canvas.addEventListener('touchend',end);
+  canvas.addEventListener('touchcancel',end);
+}
+
+async function saveImage(){
+  if(!canvas)return;
+  canvas.toBlob(async blob=>{
+    const file=new File([blob],'wallpaper.png',{type:'image/png'});
+    if(navigator.canShare&&navigator.canShare({files:[file]})){
+      try{await navigator.share({files:[file]});return}catch(e){}
+    }
+    savePreview.src=canvas.toDataURL('image/png');
+    saveModal.classList.add('show');
+  },'image/png');
+}
+
+fileInput.onchange=e=>{if(e.target.files[0])loadImage(e.target.files[0])};
+preset.onchange=()=>{if(sourceImg){const[w,h]=getPresetSize();initCanvas(w,h);drawCover(sourceImg,w,h);history=[];saveState()}};
+toolRect.onclick=()=>{tool='rect';toolRect.classList.add('active');toolBrush.classList.remove('active')};
+toolBrush.onclick=()=>{tool='brush';toolBrush.classList.add('active');toolRect.classList.remove('active')};
+undoBtn.onclick=undo;
+resetBtn.onclick=reset;
+downloadBtn.onclick=saveImage;
+closeModal.onclick=()=>saveModal.classList.remove('show');
+window.addEventListener('resize',fitCanvas);
+window.addEventListener('orientationchange',()=>setTimeout(fitCanvas,200));
+</script>
+</body>
+</html>
